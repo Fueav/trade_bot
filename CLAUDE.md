@@ -1,139 +1,190 @@
-# Trade Bot - 策略发现工厂
+# Trade Bot - LLM 驱动的策略发现工厂
 
 ## 项目定位
 
-这个项目**不是交易执行系统**，而是一个**策略发现与生成工厂**。
+这个项目**不是交易执行系统**，而是一个 **LLM 驱动的策略发现与进化工厂**。
 
 ```
-真实行情数据 → [策略发现引擎] → 100个标准化Bot策略Profile → 交给openclaw管理/执行
+用户自然语言描述 → [StrategyDesigner/LLM] → DecisionParams → [快脑决策函数] → 回测 → [每周反思进化] → 最终策略
 ```
 
-最终产出物是一组JSON策略配置文件(profiles/)，每个文件完整描述一个bot的"性格"和交易规则，可被openclaw等外部平台直接消费。后期这些策略会被封装进skills，让agent快速复制。
+核心思路：让 LLM 从真实行情中"悟"出策略参数，通过周期性反思不断进化。
 
-## 核心目标
+## 双脑架构
 
-- 让AI从近4个月的**真实行情**中"悟"出策略，而非手动设计
-- 生成**100个旗帜鲜明、差异极大**的bot策略
-- **任何行情**下都有1-2个表现特别好、1-2个表现特别差的bot
-- 策略是**可解释的规则组合**（非黑箱），便于封装为skill
+```
+┌─────────────────────────────────────────────────┐
+│  慢脑 (LLM)                                      │
+│  ├─ StrategyDesigner: 自然语言 → DecisionParams  │
+│  ├─ LLMTuner.tune: 初始参数生成                   │
+│  └─ LLMTuner.reflect: 周期性反思进化              │
+│       ├─ 输入: 本周期交易日志 + 市场环境            │
+│       ├─ 输入: 累计收益/峰值/BTC总变化 (全局视野)   │
+│       ├─ 输入: 初始参数快照 (性格漂移检测)          │
+│       └─ 输出: 微调后的 DecisionParams             │
+├─────────────────────────────────────────────────┤
+│  快脑 (决策函数)                                   │
+│  compute_signals(df, params, regime)              │
+│  → 每根K线计算 composite signal → 开多/开空/不动   │
+└─────────────────────────────────────────────────┘
+```
 
-## 多样性维度（不只是保守→激进的光谱）
+## 核心参数: DecisionParams
 
-| 维度 | 变化范围 |
+~30 个连续参数，LLM 可精细调节：
+
+| 类别 | 关键参数 |
 |------|----------|
-| 原型(10种) | 趋势追踪、均值回归、突破猎手、刮头皮、波段、动量、逆势、波动率、定投、网格 |
-| 激进度(5级) | 极保守(1x/1%) → 极激进(50x滚仓) |
-| 方向(3种) | 只做多 / 只做空 / 双向 |
-| 指标组合(20+) | EMA/RSI/MACD/布林/超级趋势/一目均衡/蜡烛形态/唐奇安/CCI/MFI... |
-| 决策逻辑 | 单指标阈值 / 多指标投票 / 指标背离 / 序列条件 |
-| 出场方式 | 固定止盈 / 移动止损 / 信号反转 / 时间退出 |
-| 仓位管理 | 固定 / 凯利 / 马丁 / 反马丁 / 波动率缩放 |
-| 滚仓 | 不滚 / 浮盈30%滚 / 浮盈50%滚（用浮盈当保证金开新仓） |
+| 信号权重(5维) | trend / momentum / mean_revert / volume / volatility |
+| 交易阈值 | entry_threshold (0.05~0.55), exit_threshold |
+| 方向偏好 | long_bias (0=只空, 0.5=双向, 1=只多) |
+| 杠杆仓位 | base_leverage (1~200x), risk_per_trade |
+| 止损止盈 | sl_atr_mult, tp_rr_ratio, trailing |
+| 滚仓 | rolling_enabled, trigger_pct, reinvest_pct |
+| Regime | regime_sensitivity, exit_on_regime_change |
+
+信号计算: `composite = Σ(weight_i × signal_i)`，超过 entry_threshold 则开仓。
 
 ## 项目结构
 
 ```
 trade_bot/
-├── main.py                          # 主入口：6步流水线（数据→regime→LLM生成→回测→筛选→输出）
-├── config/settings.yaml             # 全局配置
-├── requirements.txt                 # Python依赖
-├── src/
+├── CLAUDE.md                       # 本文档
+├── config/settings.yaml            # 全局配置
+├── requirements.txt
+│
+├── src/                            # 核心库
 │   ├── strategy/
-│   │   ├── schema.py                # ★ 核心：策略基因组Schema（BotStrategy dataclass）
-│   │   ├── indicators.py            # 20+技术指标计算（统一接口compute_indicator）
-│   │   └── signals.py               # 条件→买卖信号翻译器（evaluate_condition）
+│   │   ├── decision.py             # ★ DecisionParams + compute_signals (快脑)
+│   │   └── indicators.py           # 20+ 技术指标 (EMA/RSI/MACD/BB/ATR/ADX/Supertrend...)
 │   ├── data/
-│   │   ├── fetcher.py               # ccxt数据下载+parquet缓存
-│   │   └── regime.py                # 行情分类：trending_up/down, ranging, volatile
+│   │   ├── fetcher.py              # ccxt 数据下载 + csv 缓存 (支持 binance/okx 等)
+│   │   └── regime.py               # 行情分类: BULL / BEAR / SIDEWAYS
 │   ├── backtest/
-│   │   └── engine.py                # 回测引擎（支持杠杆/多空/滚仓/止盈止损/移动止损/爆仓）
-│   ├── generator/
-│   │   ├── llm_generator.py         # LLM策略生成（Anthropic API，带多样性矩阵和滚仓prompt）
-│   │   └── diversity.py             # 收益相关性聚类 + 多样性筛选
-│   └── output/
-│       └── profiler.py              # Bot Profile输出 + skill_summary生成
-├── profiles/                        # 最终产物：每个bot一个JSON文件 + _index.json
-├── data_cache/                      # 行情数据缓存（parquet）
-└── .claude/                         # Claude Code项目配置
+│   │   └── engine.py               # 回测引擎 (杠杆/多空/滚仓/止盈止损/爆仓/复活)
+│   └── generator/
+│       ├── llm_tuner.py            # ★ 慢脑: tune(初始生成) + reflect(周期反思进化)
+│       └── prompt_expander.py      # StrategyDesigner: 自然语言 → 参数 + 性格
+│
+├── agent_backtest.py               # 回测主逻辑 + run_with_reflection (进化回测)
+├── run_batch_agents.py             # 批量运行 + build_dashboard (HTML看板)
+├── run_80_bots.py                  # 80 bot 多样性测试
+├── run_20_reflect.py               # 20 bot 反思进化测试
+├── run_top20_evolve.py             # 精选 20 bot 进化 (多维择优)
+│
+├── data_cache/                     # K线缓存
+│   ├── binance_BTC_USDT_1h_148d.csv
+│   └── okx_BTC_USDT_15m_148d.csv
+│
+├── agent_batch_result/             # 第1批 20 bot (经典人设, 1h)
+├── agent_80_result/                # 第2批 70 bot (千人千面, 1h)
+├── agent_20_reflect/               # 第3批 20 bot (首次反思测试, 15m)
+└── agent_top20_evolve/             # 第4批 精选20 bot (多维择优+进化, 15m)
 ```
 
-## 关键设计
+## 关键机制
 
-### 策略Schema (src/strategy/schema.py)
+### 1. StrategyDesigner (prompt_expander.py)
 
-`BotStrategy` dataclass 是所有bot的统一描述格式：
-- `archetype`: 策略原型（trend_follower, mean_reverter, breakout_hunter等10种）
-- `aggressiveness`: 激进度（ultra_conservative → ultra_aggressive 5级）
-- `position`: 仓位配置（杠杆/仓位/方向/滚仓参数）
-- `entry_rules`: 入场规则（多组条件，组间OR，组内AND）
-- `exit_rule`: 出场规则（止盈/止损/移动止损/时间退出/信号退出）
-- `risk`: 风控（日最大亏损/最大回撤/冷却期）
+用户输入随意的自然语言（如"像凉兮一样干"、"我是个胆小鬼"），LLM 从第一性原理出发，生成：
+- `name`: 独特 bot 名
+- `personality`: 2-3 句性格描述
+- `reasoning`: 参数推导过程
+- `DecisionParams`: 完整参数集
 
-### 滚仓机制 (src/backtest/engine.py)
+**不使用模板**，纯生成式。
 
-`position.rolling = true` 时启用：
-1. 持仓浮盈达到 `rolling_trigger_pct`（如30%）时触发
-2. 取 `rolling_reinvest_pct`（如80%）的浮盈作为新仓保证金
-3. 以当前价、相同方向和杠杆开新仓
-4. `rolling_move_stop=true` 时老仓止损移到成本价（保本）
-5. 最多滚 `rolling_max_times` 次
-6. 效果：单边行情中指数级放大收益，回调时新仓爆仓但老仓保本
+### 2. 反思进化 (llm_tuner.reflect + run_with_reflection)
 
-### 多样性保障 (src/generator/diversity.py)
-
-1. 生成150个候选（多余50%用于筛选）
-2. 计算所有策略收益曲线的相关性矩阵
-3. 层次聚类分组
-4. 每组选最好+最差的代表（最差的也要选，因为在某行情中最差 = 在另一行情中可能最好）
-5. 剩余名额按多样性分数补齐
-
-### 数据流水线 (main.py)
+每 N 根 K 线暂停一次，LLM 根据实战结果微调参数：
 
 ```
-Step 1: fetch_ohlcv() 下载4个月K线 (ccxt + Binance)
-Step 2: classify_regime() 标记行情阶段
-Step 3: StrategyGenerator.generate_batch() LLM批量生成策略
-Step 4: batch_backtest() 回测所有策略
-Step 5: select_diverse_subset() 多样性筛选出100个
-Step 6: generate_all_profiles() 输出Bot Profile JSON
+每个周期 LLM 收到:
+  ① 本周期交易日志 (胜/亏/止损原因)
+  ② 本周期市场环境 (价格变化 + regime)
+  ③ 全局累计摘要 (总收益/峰值/回撤/BTC总变化/近3周期趋势)
+  ④ 初始参数快照 (用于性格漂移检测)
+
+LLM 输出:
+  微调后的 DecisionParams + 反思理由
 ```
+
+**防漂移机制**:
+- 自动检测 long_bias / leverage / threshold 是否偏离初始值超过阈值
+- 偏离过大时在 prompt 中插入警告
+- 单参数调整幅度限制 15%
+- prompt 强调"先看大局再看细节"、"短期亏损不是改变方向的理由"
+
+### 3. 爆仓复活 (agent_backtest.py)
+
+资金跌至初始资金 1% 以下时触发复活：
+- 重置资金到初始金额
+- blowup_count +1
+- 累计收益计入 -100%
+- 继续交易（避免激进 bot 提前退出）
+
+### 4. 回测引擎 (engine.py)
+
+- 保证金模型（开仓扣保证金，平仓归还）
+- 支持多空 + 杠杆 (1x~200x)
+- 滚仓：浮盈触发 → 用浮盈开新仓 → 老仓止损移至成本价
+- 止损：ATR 倍数 | 止盈：风险回报比 | 移动止损
+- 爆仓检测 + 复活机制
+
+### 5. Dashboard (run_batch_agents.py: build_dashboard)
+
+HTML 看板功能：
+- 对比排名表（收益/最高盈利/爆仓/Sharpe/回撤/胜率/盈亏比）可排序
+- Chart.js 累计收益曲线 + BTC 叠加（可缩放/拖拽/全选/反选）
+- 信号权重雷达图
+- 每个 bot 的详细卡片（性格/参数/交易记录）
 
 ## 运行方式
 
 ```bash
 pip install -r requirements.txt
-# 需要设置 ANTHROPIC_API_KEY 环境变量
-python main.py --symbols BTC/USDT ETH/USDT --bots 100 --generate 150
+export OPENROUTER_API_KEY=sk-or-...
+
+# 批量跑 20 个预设 bot (1h)
+python3 -u run_batch_agents.py
+
+# 80 bot 多样性测试 (1h)
+python3 -u run_80_bots.py
+
+# 20 bot 反思进化 (15m, 每周反思)
+python3 -u run_20_reflect.py
+
+# 精选 20 bot 进化测试 (15m, 多维择优)
+python3 -u run_top20_evolve.py
 ```
 
-## 当前状态
+## 历史实验结果
 
-- [x] 策略Schema定义（含滚仓）
-- [x] 技术指标库（20+指标）
-- [x] 信号生成引擎
-- [x] 数据采集模块（ccxt + 缓存）
-- [x] 行情regime识别
-- [x] 回测引擎（含滚仓+爆仓）
-- [x] LLM策略生成器（含多样性矩阵）
-- [x] 多样性评分与筛选
-- [x] Profile输出模块
-- [ ] 端到端测试（尚未跑通完整流水线）
-- [ ] 手续费模拟（config中已预留commission_rate）
-- [ ] 多币种回测（当前只用第一个symbol回测）
-- [ ] 滑点模拟
-- [ ] Profile → openclaw skill 转换器
+| 批次 | Bot数 | 数据 | 特点 | 结论 |
+|------|-------|------|------|------|
+| batch_20 | 20 | 1h/148d | 经典人设 (利弗莫尔/凉兮等) | 方向判断准的 bot 收益极高 |
+| diverse_80 | 70 | 1h/148d | 自然语言千人千面 | 杠杆是双刃剑，高杠杆峰值高但爆仓多 |
+| reflect_20 | 20 | 15m/148d | 首次反思测试 | 反思改善率 45%，激进型受益最大 |
+| top20_evolve | 20 | 15m/148d | 多维择优+进化 | 进行中... |
+
+**反思机制核心发现**:
+- 爆仓型 bot 受益极大（赌神: -2730% → +42.7%，爆仓28次→0次）
+- 原本方向正确的盈利型 bot 反而被"纠偏"变差（利弗莫尔: +55.7% → +9.0%）
+- 原因: 短视偏差 — LLM 每周只看局部"横盘"，忽略了5个月的大趋势
+- 改进: v2 reflect 加入累计上下文 + 性格漂移检测 + 惯性约束
 
 ## 编码规范
 
 - Python 3.11+
-- 使用 dataclass 而非 pydantic（轻量）
-- 数据用 pandas DataFrame，缓存用 parquet
-- 策略配置序列化为 JSON（可选YAML）
-- LLM调用使用 anthropic SDK
+- 使用 dataclass（轻量）
+- 数据用 pandas DataFrame，缓存用 csv
+- LLM 调用使用 openai SDK（通过 OpenRouter 兼容所有模型）
+- 默认模型: anthropic/claude-sonnet-4.6
 
 ## 注意事项
 
-- **不要修改schema.py中的字段名**，profile格式是和外部系统的接口契约
-- **不要减少indicators.py中的指标类型**，LLM生成的策略会引用这些指标
-- 回测引擎中的资金管理改用了保证金模型（capital是可用保证金，开仓扣保证金，平仓归还）
-- 滚仓的新仓保证金来源是浮盈，从capital中预扣
+- **不要修改 decision.py 中 DecisionParams 的字段名** — 这是 LLM 输出格式的接口契约
+- **不要减少 indicators.py 中的指标类型** — compute_signals 会引用
+- **不要修改 Regime 值 (BULL/BEAR/SIDEWAYS)** — 多模块依赖
+- 回测引擎资金管理用保证金模型（capital 是可用保证金）
+- fetcher.py 分页逻辑已适配 OKX（每次最多返回 300 根，自动翻页）
